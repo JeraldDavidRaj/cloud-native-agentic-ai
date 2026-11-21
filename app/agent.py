@@ -1,5 +1,6 @@
 
 from google import genai
+from uuid import uuid4
 
 from app.config import GEMINI_API_KEY, GEMINI_MODEL
 
@@ -10,6 +11,11 @@ from tools.registry import (
 
 from guardrails.prompt_security import detect_prompt_injection
 from guardrails.pii_protection import mask_pii
+
+from audit_logging.audit_logger import (
+    log_event,
+    generate_request_id
+)
 
 
 class AgentCore:
@@ -42,23 +48,46 @@ class AgentCore:
         if not isinstance(user_message, str) or not user_message.strip():
             return "Please enter a valid message."
 
-        # Step 2: Detect potential prompt injection
+        # Step 2: Generate a unique Request ID
+        request_id = generate_request_id()
+
+        print(f"\n[Request ID] {request_id}")
+
+        # Step 3: Record incoming request
+        log_event(
+            "USER_REQUEST",
+            {
+                "message": user_message
+            },
+            request_id
+        )
+
+        # Step 4: Detect potential prompt injection
         security_result = detect_prompt_injection(user_message)
 
         if not security_result["safe"]:
+
             print("[Security] Potential prompt injection detected.")
+
+            log_event(
+                "SECURITY_BLOCK",
+                {
+                    "reason": security_result["reason"]
+                },
+                request_id
+            )
 
             return (
                 "Your request was blocked because it contains "
                 "potentially unsafe instructions."
             )
 
-        # Step 3: Mask personally identifiable information
+        # Step 5: Mask personally identifiable information
         sanitized_message = mask_pii(user_message)
 
-        # Step 4: Send sanitized input to Gemini
         try:
 
+            # Step 6: Send sanitized input to Gemini
             interaction = self.client.interactions.create(
                 model=GEMINI_MODEL,
                 input=sanitized_message,
@@ -66,7 +95,7 @@ class AgentCore:
                 previous_interaction_id=self.previous_interaction_id
             )
 
-            # Step 5: Process function calls
+            # Step 7: Process function calls
             while True:
 
                 function_calls = [
@@ -87,7 +116,7 @@ class AgentCore:
                         f"\n[Agent] Requested tool: {tool_name}"
                     )
 
-                    # Step 6: Enforce application-side authorization
+                    # Step 8: Check tool authorization
                     if tool_name not in self.allowed_tools:
 
                         print(
@@ -99,9 +128,27 @@ class AgentCore:
                             "error": "Tool execution not permitted."
                         }
 
+                        log_event(
+                            "UNAUTHORIZED_TOOL",
+                            {
+                                "tool_name": tool_name
+                            },
+                            request_id
+                        )
+
                     else:
 
-                        # Step 7: Execute permitted tool
+                        # Record tool invocation
+                        log_event(
+                            "TOOL_CALL",
+                            {
+                                "tool_name": tool_name,
+                                "arguments": step.arguments
+                            },
+                            request_id
+                        )
+
+                        # Step 9: Execute permitted tool
                         try:
 
                             result = execute_tool(
@@ -111,16 +158,29 @@ class AgentCore:
 
                         except Exception as error:
 
-                            print("[Agent] Tool execution error:", error)
+                            print(
+                                "[Agent] Tool execution error:",
+                                error
+                            )
 
                             result = {
                                 "success": False,
                                 "error": "Tool execution failed."
                             }
 
+                    # Record tool result
+                    log_event(
+                        "TOOL_RESULT",
+                        {
+                            "tool_name": tool_name,
+                            "result": result
+                        },
+                        request_id
+                    )
+
                     print("[Agent] Tool result:", result)
 
-                    # Step 8: Return tool result to Gemini
+                    # Step 10: Return tool result to Gemini
                     function_results.append({
                         "type": "function_result",
                         "name": tool_name,
@@ -128,7 +188,7 @@ class AgentCore:
                         "result": str(result)
                     })
 
-                # Continue the interaction with tool results
+                # Continue interaction with tool results
                 interaction = self.client.interactions.create(
                     model=GEMINI_MODEL,
                     previous_interaction_id=interaction.id,
@@ -136,23 +196,50 @@ class AgentCore:
                     tools=self.tools
                 )
 
-            # Step 9: Save conversation context
+            # Step 11: Save conversation context
             self.previous_interaction_id = interaction.id
 
-            # Step 10: Validate final response
+            # Step 12: Validate final response
             response = interaction.output_text or ""
 
             if not isinstance(response, str) or not response.strip():
+
+                log_event(
+                    "EMPTY_RESPONSE",
+                    {
+                        "message": "Gemini returned an empty response."
+                    },
+                    request_id
+                )
+
                 return "I could not generate a response."
 
-            # Apply PII masking to the final response
+            # Step 13: Mask PII in final response
             response = mask_pii(response)
+
+            # Step 14: Record successful response
+            log_event(
+                "AGENT_RESPONSE",
+                {
+                    "response": response
+                },
+                request_id
+            )
 
             return response
 
         except Exception as error:
 
             print("[Agent] Error:", error)
+
+            # Record application error
+            log_event(
+                "AGENT_ERROR",
+                {
+                    "error": str(error)
+                },
+                request_id
+            )
 
             return (
                 "Sorry, an error occurred while processing "

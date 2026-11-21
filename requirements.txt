@@ -1,0 +1,11 @@
+google-genai
+python-dotenv
+fastapi
+uvicorn
+streamlit
+pydantic
+boto3
+mangum
+pypdf
+pytest
+httpx

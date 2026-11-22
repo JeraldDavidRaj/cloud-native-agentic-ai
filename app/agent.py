@@ -1,6 +1,5 @@
 
 from google import genai
-from uuid import uuid4
 
 from app.config import GEMINI_API_KEY, GEMINI_MODEL
 
@@ -11,6 +10,8 @@ from tools.registry import (
 
 from guardrails.prompt_security import detect_prompt_injection
 from guardrails.pii_protection import mask_pii
+from guardrails.rate_limiter import RateLimiter
+from guardrails.output_validation import validate_output
 
 from audit_logging.audit_logger import (
     log_event,
@@ -22,47 +23,67 @@ class AgentCore:
 
     def __init__(self):
 
-        # Initialize Gemini client
-        self.client = genai.Client(
-            api_key=GEMINI_API_KEY
-        )
+        self.client = genai.Client(api_key=GEMINI_API_KEY)
 
-        # Maintain conversation context
         self.previous_interaction_id = None
 
-        # Load registered tools
         self.tools = get_tool_definitions()
 
-        # Application-side tool allow-list
         self.allowed_tools = {
             "calculate",
             "customer_lookup",
             "fetch_public_data"
         }
 
+        # Rate limiting: 10 requests per 60 seconds
+        self.rate_limiter = RateLimiter(
+            max_requests=10,
+            time_window=60
+        )
+
         print("[Agent] Initialized successfully.")
 
     def chat(self, user_message):
 
-        # Step 1: Validate user input
         if not isinstance(user_message, str) or not user_message.strip():
             return "Please enter a valid message."
 
-        # Step 2: Generate a unique Request ID
+        # Generate a unique request ID
         request_id = generate_request_id()
 
         print(f"\n[Request ID] {request_id}")
 
-        # Step 3: Record incoming request
+        # Log incoming request
         log_event(
             "USER_REQUEST",
-            {
-                "message": user_message
-            },
+            {"message": user_message},
             request_id
         )
 
-        # Step 4: Detect potential prompt injection
+        # Local CLI session identifier
+        session_id = "local-cli-session"
+
+        # Rate limiting check
+        if not self.rate_limiter.is_allowed(session_id):
+
+            print("[Security] Rate limit exceeded.")
+
+            log_event(
+                "RATE_LIMIT_BLOCK",
+                {
+                    "session_id": session_id,
+                    "limit": 10,
+                    "time_window_seconds": 60
+                },
+                request_id
+            )
+
+            return (
+                "Rate limit exceeded. You can send a maximum "
+                "of 10 requests every 60 seconds. Please try again later."
+            )
+
+        # Prompt injection detection
         security_result = detect_prompt_injection(user_message)
 
         if not security_result["safe"]:
@@ -71,9 +92,7 @@ class AgentCore:
 
             log_event(
                 "SECURITY_BLOCK",
-                {
-                    "reason": security_result["reason"]
-                },
+                {"reason": security_result["reason"]},
                 request_id
             )
 
@@ -82,12 +101,11 @@ class AgentCore:
                 "potentially unsafe instructions."
             )
 
-        # Step 5: Mask personally identifiable information
+        # Mask PII before sending to Gemini
         sanitized_message = mask_pii(user_message)
 
         try:
 
-            # Step 6: Send sanitized input to Gemini
             interaction = self.client.interactions.create(
                 model=GEMINI_MODEL,
                 input=sanitized_message,
@@ -95,7 +113,7 @@ class AgentCore:
                 previous_interaction_id=self.previous_interaction_id
             )
 
-            # Step 7: Process function calls
+            # Process Gemini tool calls
             while True:
 
                 function_calls = [
@@ -112,11 +130,9 @@ class AgentCore:
 
                     tool_name = step.name
 
-                    print(
-                        f"\n[Agent] Requested tool: {tool_name}"
-                    )
+                    print(f"\n[Agent] Requested tool: {tool_name}")
 
-                    # Step 8: Check tool authorization
+                    # Verify tool authorization
                     if tool_name not in self.allowed_tools:
 
                         print(
@@ -130,9 +146,7 @@ class AgentCore:
 
                         log_event(
                             "UNAUTHORIZED_TOOL",
-                            {
-                                "tool_name": tool_name
-                            },
+                            {"tool_name": tool_name},
                             request_id
                         )
 
@@ -148,7 +162,6 @@ class AgentCore:
                             request_id
                         )
 
-                        # Step 9: Execute permitted tool
                         try:
 
                             result = execute_tool(
@@ -156,12 +169,9 @@ class AgentCore:
                                 step.arguments
                             )
 
-                        except Exception as error:
+                        except Exception:
 
-                            print(
-                                "[Agent] Tool execution error:",
-                                error
-                            )
+                            print("[Agent] Tool execution error.")
 
                             result = {
                                 "success": False,
@@ -180,7 +190,6 @@ class AgentCore:
 
                     print("[Agent] Tool result:", result)
 
-                    # Step 10: Return tool result to Gemini
                     function_results.append({
                         "type": "function_result",
                         "name": tool_name,
@@ -188,7 +197,7 @@ class AgentCore:
                         "result": str(result)
                     })
 
-                # Continue interaction with tool results
+                # Send tool results back to Gemini
                 interaction = self.client.interactions.create(
                     model=GEMINI_MODEL,
                     previous_interaction_id=interaction.id,
@@ -196,33 +205,46 @@ class AgentCore:
                     tools=self.tools
                 )
 
-            # Step 11: Save conversation context
+            # Store conversation context
             self.previous_interaction_id = interaction.id
 
-            # Step 12: Validate final response
             response = interaction.output_text or ""
 
-            if not isinstance(response, str) or not response.strip():
+            # Mask PII in Gemini response
+            response = mask_pii(response)
+
+            # Validate the final response
+            is_valid, validation_message = validate_output(response)
+
+            if not is_valid:
+
+                print(
+                    "[Security] Output validation failed:",
+                    validation_message
+                )
 
                 log_event(
-                    "EMPTY_RESPONSE",
+                    "OUTPUT_VALIDATION_BLOCK",
                     {
-                        "message": "Gemini returned an empty response."
+                        "reason": validation_message,
+                        "response_length": (
+                            len(response)
+                            if isinstance(response, str)
+                            else None
+                        )
                     },
                     request_id
                 )
 
-                return "I could not generate a response."
+                return (
+                    "The generated response could not be delivered "
+                    "because it did not pass security validation."
+                )
 
-            # Step 13: Mask PII in final response
-            response = mask_pii(response)
-
-            # Step 14: Record successful response
+            # Log validated response
             log_event(
                 "AGENT_RESPONSE",
-                {
-                    "response": response
-                },
+                {"response": response},
                 request_id
             )
 
@@ -232,12 +254,9 @@ class AgentCore:
 
             print("[Agent] Error:", error)
 
-            # Record application error
             log_event(
                 "AGENT_ERROR",
-                {
-                    "error": str(error)
-                },
+                {"error": str(error)},
                 request_id
             )
 

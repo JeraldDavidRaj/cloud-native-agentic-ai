@@ -1,4 +1,3 @@
-
 import streamlit as st
 import httpx
 
@@ -372,3 +371,4 @@ if user_prompt:
                     "role": "assistant",
                     "content": assistant_response
                 })
+                

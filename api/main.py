@@ -1,6 +1,7 @@
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
+from mangum import Mangum
 
 from app.agent import AgentCore
 
@@ -72,3 +73,4 @@ def chat(request: ChatRequest):
             status_code=500,
             detail="An internal error occurred while processing your request."
         )
+handler = Mangum(app)
